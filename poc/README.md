@@ -29,9 +29,31 @@ negatives allowed) that registration and the enhancement are measured against;
 it defaults to the first frame.
 
 `analyze_sequence.py` reports inter-frame global shift and changed-fraction and
-prints a verdict (SR viable / denoise-only / scene-change). `fuse_real.py` runs
-the same registration + fusion on real frames and writes a side-by-side for
-eyeballing; both are grayscale.
+prints a verdict (SR viable / object-motion / scene-change / static).
+`fuse_real.py` runs the same registration + fusion on real frames and writes a
+side-by-side for eyeballing; both are grayscale.
+
+## Tracking a moving object
+
+A static camera with one moving object has no global sub-pixel diversity — but
+re-centring the crop on the object each frame manufactures it: the object holds
+still and the background shifts, which is the scene motion SR needs.
+
+```bash
+# Track a blob per frame (temporal-median background model + largest-component
+# centroid), then triage the tracked crops like any other sequence
+./.venv/bin/python poc/recentre.py <frames_dir> [--crop 320] [--thresh 0.05] [--out DIR]
+./.venv/bin/python poc/analyze_sequence.py <out_dir>
+```
+
+`demo_tracking.py` synthesises the comparison: `demo_fixed/` (static camera,
+moving object — cannot resolve), `demo_tracked/` (re-centred on the object),
+and `demo_camera/` (the scene itself shifted — the clean viable case). Note the
+tracked crops do *not* flip the verdict: re-centred on a high-contrast object
+it dominates the phase correlation and the background shift measures ~0.
+Tracking itself is a heuristic — on sparse footage with fast motion the blob
+can jump between frames, so it works best on denser video with smaller
+inter-frame motion.
 
 ## What it does
 
