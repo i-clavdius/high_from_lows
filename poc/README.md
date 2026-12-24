@@ -41,6 +41,22 @@ explains all of them, at native resolution. `--patch` (repeatable, inside
 `--box`) fuses a small flat part on its own: it inherits the object's scale and
 corrects only its own shift. Without it, a small local correction is applied.
 
+The easiest way in is to mark the object in a window:
+
+```bash
+./.venv/bin/python poc/fuse_object.py tmp/car_frames2 --pick
+```
+
+Step to a clear frame with the arrow keys, drag a rectangle around one roughly
+flat side of the object, optionally drag details inside it, and press Enter. The
+object is followed through the clip, and the reference is the largest view that
+still matches both neighbouring frames well (`--ref N` overrides it). The run
+prints an equivalent command, so it can be repeated without the window. Press
+`u` to undo, scroll to zoom, Esc to cancel.
+
+The same thing with pixel coordinates (`--box-frame` says which frame they were
+measured on; it defaults to `--ref`):
+
 ```bash
 # number plate and grille of the approaching car
 ./.venv/bin/python poc/fuse_object.py tmp/car_frames2 --ref 7 \

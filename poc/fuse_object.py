@@ -24,7 +24,13 @@ reconstructed at 2x from the halved frames only, and the outcome is scored
 against the real reference frame. The "single-frame solve" uses the same solver
 on the reference alone, so the gap to it is what the extra frames contribute.
 
+Mark the object in a window with ``--pick``, or give ``--box`` in pixels. Marks
+are made on one frame (``--box-frame``) and followed from there. Unless ``--ref``
+is given, the reference is the largest view of the object that still matches
+both neighbouring frames well.
+
 Usage:
+    ./.venv/bin/python poc/fuse_object.py <frames_dir> --pick
     ./.venv/bin/python poc/fuse_object.py <frames_dir> --ref 3 \
         --box X0 Y0 X1 Y1 [--scale 2] [--model affine] [--validate]
 """
@@ -34,6 +40,7 @@ from __future__ import annotations
 import argparse
 import glob
 import os
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -146,8 +153,12 @@ def register(ref, other, box, init, model, search):
     return H / H[2, 2], corr
 
 
-def register_all(ims, ref, box, model, search):
-    """Track outwards from ``ref``, predicting from the neighbouring frame."""
+def register_all(ims, ref, box, model, search, span=None):
+    """Track outwards from ``ref``, predicting from the neighbouring frame.
+
+    Frames further than ``span`` away are left out (None).
+    """
+    span = len(ims) if span is None else span
     out = {ref: (np.eye(3), 1.0)}
 
     def walk(order):
@@ -157,9 +168,62 @@ def register_all(ims, ref, box, model, search):
             prev = res[k][0]
         return res
     with ThreadPoolExecutor(2) as ex:
-        for r in ex.map(walk, (range(ref - 1, -1, -1), range(ref + 1, len(ims)))):
+        for r in ex.map(walk, (
+                range(ref - 1, max(-1, ref - span - 1), -1),
+                range(ref + 1, min(len(ims), ref + span + 1)))):
             out.update(r)
-    return [out[k] for k in range(len(ims))]
+    return [out.get(k) for k in range(len(ims))]
+
+
+def moved(H, box):
+    """Bounding box of ``box`` after the warp ``H``."""
+    x0, y0, x1, y1 = box
+    x, y = apply_h(H, np.array([x0, x1, x0, x1], float),
+                   np.array([y0, y0, y1, y1], float))
+    return tuple(int(round(v)) for v in (x.min(), y.min(), x.max(), y.max()))
+
+
+def follow(ims, start, box, search, min_link=0.8):
+    """Follow a marked box frame by frame: {frame: (warp, link)}.
+
+    ``link`` is how well a frame matches the one before it on the way out from
+    ``start``. Following stops where the object is lost or leaves the picture.
+    """
+    h, w = ims[0].shape
+
+    def walk(step):
+        H, k, res = np.eye(3), start, {}
+        while 0 <= k + step < len(ims):
+            try:
+                L, link = register(ims[k], ims[k + step], moved(H, box),
+                                   np.eye(3), "affine", search)
+            except (FloatingPointError, np.linalg.LinAlgError):
+                break
+            H, k = L @ H, k + step
+            x0, y0, x1, y1 = moved(H, box)
+            if link < min_link or x0 < 0 or y0 < 0 or x1 > w or y1 > h:
+                break
+            res[k] = (H, link)
+        return res
+    out = {start: (np.eye(3), 1.0)}
+    with ThreadPoolExecutor(2) as ex:
+        for part in ex.map(walk, (-1, 1)):
+            out.update(part)
+    return out
+
+
+def choose_reference(track, start, good=0.9):
+    """The largest view that matches both of its neighbours well."""
+    def link(a, b):  # links are stored on whichever frame is further out
+        far = a if abs(a - start) > abs(b - start) else b
+        return track[far][1] if a in track and b in track else 0.0
+
+    def size(k): return np.sqrt(abs(np.linalg.det(track[k][0][:2, :2])))
+    worst = {k: min(link(k - 1, k), link(k, k + 1)) for k in track}
+    ok = [k for k in track if worst[k] >= good]
+    if ok:
+        return max(ok, key=size)
+    return max(track, key=lambda k: (worst[k], k == start))
 
 
 def local_flow(ref, other, H, box, window, limit=3.0):
@@ -315,26 +379,33 @@ def halve(a):
 
 def reconstruct(ims, ref, box, s, args, tag, psf, patch=None):
     """Fuse ``box``, or only ``patch`` with ``box`` supplying its first guess."""
-    regs = register_all(ims, ref, box, args.model, args.search)
+    # Patches share the whole-object registration, so do it once.
+    if tag not in args.cache:
+        args.cache[tag] = register_all(ims, ref, box, args.model, args.search,
+                                       args.span)
+    regs = list(args.cache[tag])
     print(f"[{tag}] {args.model} registration against frame {ref}:")
     def use(k, c): return abs(k - ref) <= args.span and c >= args.min_ncc
-    for k, (H, c) in enumerate(regs):
+    for k, reg in enumerate(regs):
+        if reg is None:
+            continue
+        H, c = reg
         px, py = apply_h(H, (box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
         mag = np.sqrt(abs(np.linalg.det(H[:2, :2])))
         print(f"  frame {k}: centre=({px:.2f},{py:.2f}) size x{mag:.3f} "
               f"ncc={c:.4f}{'' if use(k, c) else '  not fused'}")
-    warps = [r[0] for r in regs]
+    warps = [r and r[0] for r in regs]
     window = args.window
     if patch is not None:
         box, window = patch, 0  # too small to support a local flow estimate
         for k in range(len(ims)):
-            if k != ref and use(k, regs[k][1]):
+            if k != ref and regs[k] and use(k, regs[k][1]):
                 warps[k], c = register(ims[ref], ims[k], box, warps[k],
                                        args.patch_model, 0)
                 regs[k] = (warps[k], c)
                 print(f"  patch, frame {k}: ncc={c:.4f}"
                       f"{'' if use(k, c) else '  not fused'}")
-    keep = [k for k, r in enumerate(regs) if use(k, r[1])]
+    keep = [k for k, r in enumerate(regs) if r and use(k, r[1])]
     flows = [None] * len(ims)
     if window > 0:
         for k in keep:
@@ -402,10 +473,16 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("frames")
-    ap.add_argument("--ref", type=int, default=0, help="0-based reference frame")
-    ap.add_argument("--box", type=int, nargs=4, required=True,
+    ap.add_argument("--ref", type=int, default=None,
+                    help="0-based reference frame (default: chosen for you)")
+    ap.add_argument("--box", type=int, nargs=4,
                     metavar=("X0", "Y0", "X1", "Y1"),
-                    help="object box in the reference frame, in pixels")
+                    help="object box, in pixels of --box-frame")
+    ap.add_argument("--pick", action="store_true",
+                    help="mark the object, and any details, in a window")
+    ap.add_argument("--box-frame", type=int, default=None,
+                    help="frame the marks are made on (default: --ref, else 0); "
+                         "with --pick, the frame shown first (default: middle)")
     ap.add_argument("--patch", type=int, nargs=4, action="append", default=[],
                     metavar=("X0", "Y0", "X1", "Y1"),
                     help="fuse only this flat part of the object (repeatable)")
@@ -442,9 +519,23 @@ def main() -> None:
     paths = sorted(p for e in EXTS for p in glob.glob(os.path.join(args.frames, e)))
     if len(paths) < 2:
         raise SystemExit(f"need at least 2 frames in {args.frames}")
-    if not -len(paths) <= args.ref < len(paths):
-        raise SystemExit(f"--ref {args.ref} out of range for {len(paths)} frames")
-    ref = args.ref % len(paths)
+    for name in ("ref", "box_frame"):
+        v = getattr(args, name)
+        if v is not None:
+            if not -len(paths) <= v < len(paths):
+                raise SystemExit(f"--{name.replace('_', '-')} {v} out of range "
+                                 f"for {len(paths)} frames")
+            setattr(args, name, v % len(paths))
+    if args.pick == bool(args.box):
+        raise SystemExit("give either --pick or --box")
+    start = args.box_frame if args.box_frame is not None else args.ref
+    if args.pick:
+        from pick import pick
+        marked = pick(paths, len(paths) // 2 if start is None else start)
+        if marked is None:
+            raise SystemExit("cancelled")
+        start, args.box, args.patch = marked
+    start = start or 0
     with ThreadPoolExecutor(4) as ex:
         ims = list(ex.map(lambda p: np.asarray(
             Image.open(p).convert("L")).astype(float) / 255, paths))
@@ -457,6 +548,32 @@ def main() -> None:
     for a, b, c, d in args.patch:
         if not (x0 <= a and a + 20 <= c <= x1 and y0 <= b and b + 20 <= d <= y1):
             raise SystemExit("--patch must lie inside --box, at least 20 px a side")
+    marks = [args.box] + args.patch
+    if args.ref is None or args.ref != start:
+        track = follow(ims, start, args.box, args.search)
+        ref = choose_reference(track, start) if args.ref is None else args.ref
+        if ref not in track:
+            raise SystemExit(f"lost the object between frame {start} and --ref "
+                             f"{ref}; followed it through frames "
+                             f"{min(track)}-{max(track)}")
+        print(f"followed the object from frame {start} through frames "
+              f"{min(track)}-{max(track)}")
+        H = track[ref][0]
+        args.box = moved(H, args.box)
+        X0, Y0, X1, Y1 = args.box
+        args.patch = [(max(a, X0), max(b, Y0), min(c, X1), min(d, Y1))
+                      for a, b, c, d in (moved(H, p) for p in args.patch)]
+        for a, b, c, d in args.patch:
+            if min(c - a, d - b) < 20:
+                raise SystemExit(f"a patch is under 20 px in frame {ref}; mark "
+                                 "it larger or choose a closer --ref")
+    else:
+        ref = args.ref
+    args.cache = {}
+    def show(b): return " ".join(str(v) for v in b)
+    print("to repeat: fuse_object.py " + shlex.quote(args.frames)
+          + f" --box-frame {start} --ref {ref} --box {show(marks[0])}"
+          + "".join(f" --patch {show(m)}" for m in marks[1:]))
     print(f"{len(ims)} frames {w}x{h}; reference = frame {ref} "
           f"({os.path.basename(paths[ref])})")
 
