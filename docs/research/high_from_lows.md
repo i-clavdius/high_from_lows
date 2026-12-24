@@ -119,15 +119,15 @@ Run with `poc/run.sh` (or `./.venv/bin/python poc/superres_poc.py --help`).
 
 | method                              | PSNR    |
 |-------------------------------------|---------|
-| single-frame bicubic upsample       | 20.1 dB |
-| frame-average upsample              | 18.5 dB |
+| single-frame bicubic upsample       | 21.0 dB |
+| frame-average upsample              | 18.7 dB |
 | multi-frame fusion, known offsets   | **25.4 dB** |
 | multi-frame fusion, registered offs | 18.7 dB |
 
 Two findings worth keeping:
 
 - **Fusion recovers resolution.** With correct offsets, fusion beats the
-  single-frame and averaged baselines by ~5 dB — the sub-pixel diversity is
+  single-frame baseline by ~4.4 dB (averaged: ~6.7 dB) — the sub-pixel diversity is
   genuinely doing work, not just denoising.
 - **Registration is the bottleneck.** Re-estimating offsets lands within ~0.17 px,
   which sounds small but is enough to degrade the reconstruction. This mirrors

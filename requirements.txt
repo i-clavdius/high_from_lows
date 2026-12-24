@@ -1,0 +1,6 @@
+# Direct dependencies. Minimums are the versions this was developed with, on
+# Python 3.9; newer Pythons will resolve to newer releases.
+numpy>=2.0.2
+scipy>=1.13.1
+matplotlib>=3.9.4
+pillow>=11.3.0
