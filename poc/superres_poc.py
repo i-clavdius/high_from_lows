@@ -221,7 +221,9 @@ def backproject_fuse(frames, shifts, s: int, step: float, iters: int,
     lh, lw = base.shape
     hh, ww = lh * s, lw * s
     # Initialise from an upsampled reference frame.
-    hr = ndimage.zoom(base, s, order=3)[:hh, :ww]
+    # grid_mode aligns pixel areas; the default aligns corner pixel centres and
+    # displaces the image by up to (s - 1) / 2 high-res pixels.
+    hr = ndimage.zoom(base, s, order=3, mode="nearest", grid_mode=True)[:hh, :ww]
     if hr.shape != (hh, ww):  # guard against zoom rounding
         hr = np.pad(hr, ((0, hh - hr.shape[0]), (0, ww - hr.shape[1])))
 
@@ -244,7 +246,7 @@ def backproject_fuse(frames, shifts, s: int, step: float, iters: int,
 
 def upsample_bicubic(low: np.ndarray, s: int) -> np.ndarray:
     """Upscale a single low-res frame by ``s`` (baseline)."""
-    up = ndimage.zoom(low, s, order=3)
+    up = ndimage.zoom(low, s, order=3, mode="nearest", grid_mode=True)
     return np.clip(up, 0.0, 1.0)
 
 

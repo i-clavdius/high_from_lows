@@ -33,6 +33,31 @@ prints a verdict (SR viable / object-motion / scene-change / static).
 `fuse_real.py` runs the same registration + fusion on real frames and writes a
 side-by-side for eyeballing; both are grayscale.
 
+## Fusing one moving object onto a reference frame
+
+`fuse_object.py` registers the object's own pixels between frames (gradient-
+weighted affine alignment plus a small local correction), rejects pixels that
+disagree, and fuses the rest onto the reference at native resolution.
+
+```bash
+./.venv/bin/python poc/fuse_object.py <frames_dir> --ref 3 --box X0 Y0 X1 Y1
+./.venv/bin/python poc/fuse_object.py <frames_dir> --ref 3 --box X0 Y0 X1 Y1 --validate
+```
+
+`--validate` halves every frame, rebuilds at 2x and scores against the real
+reference. On the 7-frame dashcam set (`--box 1436 740 1606 884`) fusion scores
+25.99 dB against 25.75 for bicubic. Settings were tuned on that case; on
+references 2 and 4 the van came out 0.2-0.3 dB *below* bicubic, while a static
+barrier gained 0.3-0.6 dB. Only adjacent frames helped (`--span 1`).
+
+On a second clip of 14 consecutive frames, with the same settings, fusion beat
+bicubic for both boxes (whole car, front) at all five references tested (3, 5,
+7, 9, 11): mean +0.8 dB for the car and +1.3 dB for the front at `--span 2`.
+Gains usually fade beyond span 2. The same motion applied to clean simulated
+frames gained 5-6 dB at span 2, so the rest is lost to real-footage effects
+(compression, in-camera processing, changing viewpoint and reflections). At
+native resolution the visible change is mostly noise removal, not new detail.
+
 ## Tracking a moving object
 
 A static camera with one moving object has no global sub-pixel diversity — but
