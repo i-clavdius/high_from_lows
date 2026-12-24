@@ -1,8 +1,8 @@
 """Triage a dumped frame sequence before fusing it.
 
-Reads a directory of frames and reports, per frame (relative to frame 0):
-the global sub-pixel shift (phase correlation) and the fraction of pixels that
-changed. It then prints a verdict on whether multi-frame super-resolution is
+Reads a directory of frames and reports, per frame (relative to the reference
+frame, ``--ref``): the global sub-pixel shift (phase correlation) and the
+fraction of pixels that changed. It then prints a verdict on whether multi-frame super-resolution is
 likely to help:
 
   * sub-pixel global motion present  -> SR is viable;
@@ -21,6 +21,7 @@ import os
 
 import numpy as np
 from PIL import Image
+from scipy import ndimage
 
 from superres_poc import phase_correlation_shift
 
@@ -42,6 +43,8 @@ def load_gray(path: str, work: int) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("frames", help="directory of frame images")
+    ap.add_argument("--ref", type=int, default=0,
+                    help="0-based index (negatives allowed) of the reference frame")
     ap.add_argument("--work", type=int, default=240,
                     help="working resolution (longest edge) for analysis")
     ap.add_argument("--thresh", type=float, default=0.05,
@@ -57,25 +60,45 @@ def main() -> None:
         raise SystemExit(f"need at least 2 frames in {args.frames}")
 
     ims = [load_gray(p, args.work) for p in paths]
-    print(f"{len(ims)} frames @ {ims[0].shape[1]}x{ims[0].shape[0]} working res\n")
+    if not -len(ims) <= args.ref < len(ims):
+        raise SystemExit(f"--ref {args.ref} out of range for {len(ims)} frames")
+    ref = args.ref % len(ims)  # allow negative indices
+    print(f"{len(ims)} frames @ {ims[0].shape[1]}x{ims[0].shape[0]} working res, "
+          f"ref=frame {ref}\n")
 
-    smags, changed = [], []
-    for i in range(1, len(ims)):
-        dy, dx = phase_correlation_shift(ims[0], ims[i], up=8)
-        d = np.abs(ims[0] - ims[i])
+    smags, chg_b, chg_a, res_b, res_a = [], [], [], [], []
+    for i in range(len(ims)):
+        if i == ref:
+            continue
+        dy, dx = phase_correlation_shift(ims[ref], ims[i], up=8)
+        aligned = ndimage.shift(ims[ref], (dy, dx), order=1, mode="reflect")
+        d_before = np.abs(ims[ref] - ims[i])
+        d_after = np.abs(aligned - ims[i])
         smags.append(float(np.hypot(dy, dx)))
-        changed.append(float((d > args.thresh).mean()))
+        chg_b.append(float((d_before > args.thresh).mean()))
+        chg_a.append(float((d_after > args.thresh).mean()))
+        res_b.append(float(d_before.mean()))
+        res_a.append(float(d_after.mean()))
         print(f" frame {i:3d}: shift=({dy:+.3f},{dx:+.3f}) |s|={smags[-1]:.3f}px "
-              f"changed={changed[-1] * 100:5.2f}% mean|d|={d.mean():.4f}")
+              f"changed {chg_b[-1] * 100:5.2f}%->{chg_a[-1] * 100:5.2f}% "
+              f"mean|d| {res_b[-1]:.4f}->{res_a[-1]:.4f}")
 
     print("\nSummary:")
     print(f"  mean |global shift| : {np.mean(smags):.3f} px (max {np.max(smags):.3f})")
-    print(f"  max changed fraction: {max(changed) * 100:.2f}%")
-    if max(changed) > 0.25:
+    print(f"  changed fraction    : {max(chg_b) * 100:.2f}% before aligning, "
+          f"{max(chg_a) * 100:.2f}% after")
+    # Real global motion = a consistent shift that actually aligns the frames:
+    # after applying it the changed fraction drops to roughly the object-only
+    # level. A spurious object-driven shift leaves the residual high.
+    aligned = bool(np.mean(smags) >= args.motion_px and max(chg_a) < 0.10)
+    if aligned:
+        verdict = ("Global camera motion confirmed -> multi-frame SR is viable.")
+    elif max(chg_b) > 0.25:
         verdict = ("LARGE scene change -> fusion will ghost; treat as video SR "
                    "or pick a single frame.")
-    elif np.mean(smags) >= args.motion_px:
-        verdict = ("Sub-pixel global motion present -> multi-frame SR is viable.")
+    elif max(chg_b) > 0.05:
+        verdict = ("Local object motion over a static background -> SR cannot "
+                   "resolve the scene; fusion only denoises (and ghosts the object).")
     else:
         verdict = ("Static background, ~no global shift -> SR adds nothing "
                    "beyond denoising.")

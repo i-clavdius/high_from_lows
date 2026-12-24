@@ -208,18 +208,20 @@ def register_frames(frames) -> list[tuple[float, float]]:
 # --------------------------------------------------------------------------- #
 
 def backproject_fuse(frames, shifts, s: int, step: float, iters: int,
-                     smooth: float = 0.0) -> np.ndarray:
+                     smooth: float = 0.0, init=None) -> np.ndarray:
     """Reconstruct a high-res image from low-res frames and their shifts.
 
     Minimises the data term || boxavg(shift(H, shift_k)) - L_k ||^2 by
     iterative back-projection: project each frame's residual onto the
     high-res grid and accumulate. ``smooth`` (optional) applies a light
-    Gaussian blur each iteration to suppress noise.
+    Gaussian blur each iteration to suppress noise. ``init`` (optional) is the
+    low-res image to start from; defaults to the first frame.
     """
-    lh, lw = frames[0].shape
+    base = frames[0] if init is None else init
+    lh, lw = base.shape
     hh, ww = lh * s, lw * s
     # Initialise from an upsampled reference frame.
-    hr = ndimage.zoom(frames[0], s, order=3)[:hh, :ww]
+    hr = ndimage.zoom(base, s, order=3)[:hh, :ww]
     if hr.shape != (hh, ww):  # guard against zoom rounding
         hr = np.pad(hr, ((0, hh - hr.shape[0]), (0, ww - hr.shape[1])))
 

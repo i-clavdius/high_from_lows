@@ -46,6 +46,9 @@ def load_gray(path: str, low_size: int) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("frames", help="directory of frame images")
+    ap.add_argument("--ref", type=int, default=0,
+                    help="0-based index (negatives allowed) of the frame used as "
+                         "the registration/enhancement basis")
     ap.add_argument("--scale", type=int, default=4, help="upsampling factor")
     ap.add_argument("--low-size", type=int, default=320,
                     help="working low-res longest edge (frames are downscaled)")
@@ -63,18 +66,29 @@ def main() -> None:
     os.makedirs(args.out, exist_ok=True)
 
     ims = [load_gray(p, args.low_size) for p in paths]
+    if not -len(ims) <= args.ref < len(ims):
+        raise SystemExit(f"--ref {args.ref} out of range for {len(ims)} frames")
+    ref = args.ref % len(ims)  # allow negative indices
     print(f"{len(ims)} frames @ {ims[0].shape[1]}x{ims[0].shape[0]} (low-res), "
-          f"upscale {args.scale}x")
+          f"upscale {args.scale}x, basis=frame {ref}")
 
-    shifts = [phase_correlation_shift(ims[0], f, up=8) for f in ims]
+    shifts = [phase_correlation_shift(ims[ref], f, up=8) for f in ims]
     for i, (dy, dx) in enumerate(shifts):
         print(f" frame {i}: shift=({dy:+.3f},{dx:+.3f})")
 
-    fused = backproject_fuse(ims, shifts, args.scale, args.step, args.iters)
-    single = upsample_bicubic(ims[0], args.scale)
+    smag = float(np.mean([np.hypot(dy, dx) for dy, dx in shifts]))
+    if smag < 0.2:
+        print("\nNOTE: near-zero global shift across frames (static camera). There "
+              "is no sub-pixel diversity to exploit, so fusion cannot add "
+              "resolution and will resemble the frame-average; it can only "
+              "denoise. Run analyze_sequence.py for a full triage.")
+
+    fused = backproject_fuse(ims, shifts, args.scale, args.step, args.iters,
+                             init=ims[ref])
+    single = upsample_bicubic(ims[ref], args.scale)
     mean_up = upsample_bicubic(np.mean(ims, axis=0), args.scale)
 
-    panels = [("input (low-res)", ims[0]),
+    panels = [(f"basis frame {ref}", ims[ref]),
               (f"single-frame upsample", single),
               (f"frame-average upsample", mean_up),
               (f"multi-frame fusion", fused)]

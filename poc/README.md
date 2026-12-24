@@ -18,11 +18,15 @@ Outputs land in `poc/output/` (`comparison.png`, plus `.npy` arrays).
 
 ```bash
 # Triage a dumped sequence first: is there sub-pixel motion to exploit?
-./.venv/bin/python poc/analyze_sequence.py <frames_dir>
+./.venv/bin/python poc/analyze_sequence.py <frames_dir> [--ref N]
 
 # Visual-only fusion (no ground truth): writes comparison_real.png + fused_real.png
-./.venv/bin/python poc/fuse_real.py <frames_dir> [--scale 4] [--low-size 320]
+./.venv/bin/python poc/fuse_real.py <frames_dir> [--scale 4] [--low-size 320] [--ref N]
 ```
+
+`--ref N` picks the basis frame (0-based index into the sorted directory,
+negatives allowed) that registration and the enhancement are measured against;
+it defaults to the first frame.
 
 `analyze_sequence.py` reports inter-frame global shift and changed-fraction and
 prints a verdict (SR viable / denoise-only / scene-change). `fuse_real.py` runs
