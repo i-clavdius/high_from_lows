@@ -13,6 +13,10 @@ the reference frame, whatever the camera and background are doing:
   3. fuse: solve one regularised least-squares problem in which every observed
      pixel is an area integral of the high-res object seen through its warp.
 
+``--patch`` (repeatable) fuses a small flat part of the object, such as a number
+plate or grille, on its own. Each patch starts from the whole-object warp, so it
+inherits its scale, and then corrects only its own shift.
+
 Luminance is super-resolved; colour is interpolated from the reference frame.
 
 ``--validate`` measures the result: every frame is halved, the object is
@@ -252,7 +256,7 @@ def local_mean(r, ok, sig):
             / (ndimage.gaussian_filter(ok.astype(float), sig) + 1e-9))[ok]
 
 
-def fuse(ims, warps, flows, keep, ref, box, s, lam, psf, tol=0.06, rounds=4):
+def fuse(ims, warps, flows, keep, ref, box, s, lam, psf, tol=0.25, rounds=4):
     """Robust regularised least squares, started from the bicubic upsample."""
     x = bicubic(ims[ref], box, s)
     shape = x.shape
@@ -309,7 +313,8 @@ def halve(a):
     return a[:h, :w].reshape(h // 2, 2, w // 2, 2).mean((1, 3))
 
 
-def reconstruct(ims, ref, box, s, args, tag, psf):
+def reconstruct(ims, ref, box, s, args, tag, psf, patch=None):
+    """Fuse ``box``, or only ``patch`` with ``box`` supplying its first guess."""
     regs = register_all(ims, ref, box, args.model, args.search)
     print(f"[{tag}] {args.model} registration against frame {ref}:")
     def use(k, c): return abs(k - ref) <= args.span and c >= args.min_ncc
@@ -319,12 +324,22 @@ def reconstruct(ims, ref, box, s, args, tag, psf):
         print(f"  frame {k}: centre=({px:.2f},{py:.2f}) size x{mag:.3f} "
               f"ncc={c:.4f}{'' if use(k, c) else '  not fused'}")
     warps = [r[0] for r in regs]
+    window = args.window
+    if patch is not None:
+        box, window = patch, 0  # too small to support a local flow estimate
+        for k in range(len(ims)):
+            if k != ref and use(k, regs[k][1]):
+                warps[k], c = register(ims[ref], ims[k], box, warps[k],
+                                       args.patch_model, 0)
+                regs[k] = (warps[k], c)
+                print(f"  patch, frame {k}: ncc={c:.4f}"
+                      f"{'' if use(k, c) else '  not fused'}")
     keep = [k for k, r in enumerate(regs) if use(k, r[1])]
     flows = [None] * len(ims)
-    if args.window > 0:
+    if window > 0:
         for k in keep:
             if k != ref:
-                flows[k] = local_flow(ims[ref], ims[k], warps[k], box, args.window)
+                flows[k] = local_flow(ims[ref], ims[k], warps[k], box, window)
     fused, used = fuse(ims, warps, flows, keep, ref, box, s, args.lam, psf, args.tol)
     print("  mean pixel weight: " +
           ", ".join(f"{k}:{u:.2f}" for k, u in zip(keep, used)))
@@ -350,6 +365,39 @@ def sheet(panels, path, height=560):
     out.save(path)
 
 
+def run(ims, paths, ref, args, patch, out):
+    region = patch or args.box
+    if args.validate:
+        def half(b): return b and tuple(v // 2 for v in b)
+        hb = half(region)
+        bic, single, fused = reconstruct([halve(i) for i in ims], ref,
+                                         half(args.box), 2, args,
+                                         "validate, half-size input", 0.0,
+                                         half(patch))
+        truth = ims[ref][hb[1] * 2:hb[3] * 2, hb[0] * 2:hb[2] * 2]
+        m = 8  # ignore the rim, which other frames only partly cover
+        print("  PSNR against the real reference frame:")
+        res = []
+        for name, a in (("bicubic", bic), ("single-frame solve", single),
+                        ("multi-frame fusion", fused)):
+            v = psnr(a[m:-m, m:-m], truth[m:-m, m:-m])
+            res.append((f"{name} {v:.2f} dB", a))
+            print(f"    {name:20s} {v:6.2f} dB")
+        sheet(res + [("real frame", truth)], os.path.join(out, "validate.png"))
+        return
+    bic, single, fused = reconstruct(ims, ref, args.box, args.scale, args,
+                                     "native", args.psf, patch)
+    rgb = np.asarray(Image.open(paths[ref]).convert("RGB")).astype(float) / 255
+    col = np.stack([bicubic(rgb[..., c], region, args.scale)
+                    for c in range(3)], -1)
+    def tint(luma): return np.clip(col + (luma - bic)[..., None], 0, 1)
+    sheet([("bicubic", tint(bic)), ("single-frame solve", tint(single)),
+           ("multi-frame fusion", tint(fused))],
+          os.path.join(out, "comparison.png"))
+    Image.fromarray((tint(fused) * 255 + .5).astype(np.uint8)).save(
+        os.path.join(out, "fused.png"))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -358,26 +406,38 @@ def main() -> None:
     ap.add_argument("--box", type=int, nargs=4, required=True,
                     metavar=("X0", "Y0", "X1", "Y1"),
                     help="object box in the reference frame, in pixels")
+    ap.add_argument("--patch", type=int, nargs=4, action="append", default=[],
+                    metavar=("X0", "Y0", "X1", "Y1"),
+                    help="fuse only this flat part of the object (repeatable)")
+    ap.add_argument("--patch-model", choices=MODELS, default="translation",
+                    help="how a patch may move relative to the whole object")
     ap.add_argument("--scale", type=int, default=2)
     ap.add_argument("--model", choices=MODELS, default="affine")
     ap.add_argument("--search", type=int, default=40,
                     help="largest unpredicted shift between frames, in pixels")
-    ap.add_argument("--span", type=int, default=1,
+    ap.add_argument("--span", type=int, default=8,
                     help="fuse frames at most this far from the reference")
     ap.add_argument("--min-ncc", type=float, default=0.8,
                     help="drop frames that correlate worse than this")
-    ap.add_argument("--lam", type=float, default=0.1, help="smoothness weight")
+    ap.add_argument("--lam", type=float, default=None,
+                    help="smoothness weight (default 2.0; 0.1 with --validate)")
     ap.add_argument("--psf", type=float, default=0.3,
                     help="lens/codec blur beyond the pixel box (sigma, pixels)")
     ap.add_argument("--window", type=float, default=8.0,
                     help="local alignment window (sigma, pixels); 0 disables it")
-    ap.add_argument("--tol", type=float, default=0.06,
-                    help="disagreement at which a frame's pixels lose weight")
+    ap.add_argument("--tol", type=float, default=None,
+                    help="disagreement at which a frame's pixels lose weight "
+                         "(default 0.25; 0.06 with --validate)")
     ap.add_argument("--validate", action="store_true",
                     help="halve the frames, rebuild at 2x, score against reality")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__),
                                                   "output", "object"))
     args = ap.parse_args()
+    # Halving averages away much of the codec noise, so it needs less smoothing.
+    if args.lam is None:
+        args.lam = 0.1 if args.validate else 2.0
+    if args.tol is None:
+        args.tol = 0.06 if args.validate else 0.25
 
     paths = sorted(p for e in EXTS for p in glob.glob(os.path.join(args.frames, e)))
     if len(paths) < 2:
@@ -394,39 +454,17 @@ def main() -> None:
     x0, y0, x1, y1 = args.box
     if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
         raise SystemExit(f"--box must lie inside the {w}x{h} frame")
-    os.makedirs(args.out, exist_ok=True)
+    for a, b, c, d in args.patch:
+        if not (x0 <= a and a + 20 <= c <= x1 and y0 <= b and b + 20 <= d <= y1):
+            raise SystemExit("--patch must lie inside --box, at least 20 px a side")
     print(f"{len(ims)} frames {w}x{h}; reference = frame {ref} "
           f"({os.path.basename(paths[ref])})")
 
-    if args.validate:
-        hb = (x0 // 2, y0 // 2, x1 // 2, y1 // 2)
-        bic, single, fused = reconstruct([halve(i) for i in ims], ref, hb, 2,
-                                         args, "validate, half-size input", 0.0)
-        truth = ims[ref][hb[1] * 2:hb[3] * 2, hb[0] * 2:hb[2] * 2]
-        m = 8  # ignore the rim, which other frames only partly cover
-        print("  PSNR against the real reference frame:")
-        res = []
-        for name, a in (("bicubic", bic), ("single-frame solve", single),
-                        ("multi-frame fusion", fused)):
-            v = psnr(a[m:-m, m:-m], truth[m:-m, m:-m])
-            res.append((f"{name} {v:.2f} dB", a))
-            print(f"    {name:20s} {v:6.2f} dB")
-        sheet(res + [("real frame", truth)],
-              os.path.join(args.out, "validate.png"))
-
-    else:
-        bic, single, fused = reconstruct(ims, ref, args.box, args.scale, args,
-                                         "native", args.psf)
-        rgb = np.asarray(Image.open(paths[ref]).convert("RGB")).astype(float) / 255
-        col = np.stack([bicubic(rgb[..., c], args.box, args.scale)
-                        for c in range(3)], -1)
-        def tint(luma): return np.clip(col + (luma - bic)[..., None], 0, 1)
-        sheet([("bicubic", tint(bic)), ("single-frame solve", tint(single)),
-               ("multi-frame fusion", tint(fused))],
-              os.path.join(args.out, "comparison.png"))
-        Image.fromarray((tint(fused) * 255 + .5).astype(np.uint8)).save(
-            os.path.join(args.out, "fused.png"))
-    print(f"wrote results to {args.out}/")
+    for i, patch in enumerate(args.patch or [None]):
+        out = args.out if patch is None else os.path.join(args.out, f"patch{i}")
+        os.makedirs(out, exist_ok=True)
+        run(ims, paths, ref, args, patch, out)
+        print(f"wrote results to {out}/")
 
 
 if __name__ == "__main__":

@@ -36,27 +36,48 @@ side-by-side for eyeballing; both are grayscale.
 ## Fusing one moving object onto a reference frame
 
 `fuse_object.py` registers the object's own pixels between frames (gradient-
-weighted affine alignment plus a small local correction), rejects pixels that
-disagree, and fuses the rest onto the reference at native resolution.
+weighted affine alignment), then solves for the high-res object that best
+explains all of them, at native resolution. `--patch` (repeatable, inside
+`--box`) fuses a small flat part on its own: it inherits the object's scale and
+corrects only its own shift. Without it, a small local correction is applied.
 
 ```bash
-./.venv/bin/python poc/fuse_object.py <frames_dir> --ref 3 --box X0 Y0 X1 Y1
-./.venv/bin/python poc/fuse_object.py <frames_dir> --ref 3 --box X0 Y0 X1 Y1 --validate
+# number plate and grille of the approaching car
+./.venv/bin/python poc/fuse_object.py tmp/car_frames2 --ref 7 \
+    --box 1500 780 1636 862 --patch 1546 822 1612 856 --patch 1530 796 1628 842
+# number plate of the van
+./.venv/bin/python poc/fuse_object.py tmp/car_frames --ref 3 \
+    --box 1480 770 1606 880 --patch 1514 834 1586 868
 ```
 
-`--validate` halves every frame, rebuilds at 2x and scores against the real
-reference. On the 7-frame dashcam set (`--box 1436 740 1606 884`) fusion scores
-25.99 dB against 25.75 for bicubic. Settings were tuned on that case; on
-references 2 and 4 the van came out 0.2-0.3 dB *below* bicubic, while a static
-barrier gained 0.3-0.6 dB. Only adjacent frames helped (`--span 1`).
+### Measured at native resolution
 
-On a second clip of 14 consecutive frames, with the same settings, fusion beat
-bicubic for both boxes (whole car, front) at all five references tested (3, 5,
-7, 9, 11): mean +0.8 dB for the car and +1.3 dB for the front at `--span 2`.
-Gains usually fade beyond span 2. The same motion applied to clean simulated
-frames gained 5-6 dB at span 2, so the rest is lost to real-footage effects
-(compression, in-camera processing, changing viewpoint and reflections). At
-native resolution the visible change is mostly noise removal, not new detail.
+The approaching car allows a real test: fuse the distant car, then score it
+against a later close-up (frame 18) that the fusion never sees; frames after 15
+are excluded. PSNR after matching brightness and contrast:
+
+| Part, reference | Bicubic | Best single later frame | Earlier frames only | All frames |
+|-----------------|---------|-------------------------|---------------------|------------|
+| plate, 5 (tuned)  | 18.02 | 19.19 | 18.49 | **19.88** |
+| plate, 7          | 18.19 | 19.84 | 18.74 | **20.70** |
+| plate, 9 (tuned)  | 18.99 | 19.70 | 19.36 | **20.65** |
+| plate, 11         | 19.47 | 20.11 | 20.17 | **20.95** |
+| grille, 5         | 17.91 | 18.61 | 17.70 | **18.98** |
+| grille, 7         | 17.87 | 19.17 | 18.01 | **19.64** |
+| grille, 9         | 18.52 | 19.20 | 18.39 | **19.89** |
+| grille, 11        | 19.18 | 19.08 | 18.99 | **19.96** |
+
+- Much of the gain comes from frames where the object is larger. Fusion still
+  beats the best of those on its own by 0.4-0.9 dB.
+- What unlocked it was stronger smoothing (`--lam 2`), a looser rejection
+  tolerance (`--tol 0.25`) and more frames (`--span 8`). The earlier settings
+  reproduced each frame's codec artefacts and discarded most neighbour pixels.
+- The looser tolerance gives less protection when something passes in front of
+  the object; lower `--tol` in that case.
+
+`--validate` halves every frame, rebuilds at 2x and scores against the real
+reference. Halving averages away codec noise, so it uses lighter settings and
+does **not** predict which settings work best at native resolution.
 
 ## Tracking a moving object
 
