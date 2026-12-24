@@ -4,6 +4,8 @@ Self-contained demonstration that low-resolution frames sampled at different
 sub-pixel offsets can be fused back into a single higher-resolution still.
 See `../docs/research/high_from_lows.md` for the full research note.
 
+Set up the Python environment first: see [Setup](../README.md#setup).
+
 ## Run
 
 ```bash
